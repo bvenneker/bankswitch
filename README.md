@@ -9,7 +9,8 @@
 </p>
 
 ---
-***But first:*** I made this software for me. If anyone else finds it useful, go ahead. No guaranties.
+**But first:** I made this software for me. If anyone else finds it useful, go ahead. No guaranties.
+I use this software to edit and compile Assembly code for 8 bit computers. 
 ---
 Bankswitch is a small, focused editor for retro programming on Linux. It colours
 **KickAssembler** (6502) and **SjASMPlus** (Z80) source, shows every label in a side
