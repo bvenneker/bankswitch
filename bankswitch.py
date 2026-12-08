@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import bisect
 import codecs
+import faulthandler
 import json
 import os
 import re
@@ -765,6 +766,253 @@ def decode_bytes(raw: bytes):
     return text.replace("\r\n", "\n").replace("\r", "\n"), enc, newline
 
 
+# ---------------------------------------------------------------------------
+#  Programmer's calculator (pure logic, no Qt)
+# ---------------------------------------------------------------------------
+CALC_SIZES = (("BYTE", 8), ("WORD", 16), ("DWORD", 32), ("QWORD", 64))
+CALC_PREC = {"|": 0, "^": 1, "&": 2, "<<": 3, ">>": 3, "+": 4, "-": 4, "*": 5, "/": 5, "%": 5}
+CALC_SYMBOLS = {"+": "+", "-": "\u2212", "*": "\xd7", "/": "\xf7", "%": "mod",
+                "<<": "<<", ">>": ">>", "&": "and", "|": "or", "^": "xor"}
+CALC_DIGITS = {2: "01", 10: "0123456789", 16: "0123456789ABCDEF"}
+
+
+def format_number(value: int, base: int, group: bool = True) -> str:
+    if base == 16:
+        s, g = "%X" % value, 4
+    elif base == 2:
+        s, g = bin(value)[2:], 4
+    else:
+        s, g = str(value), 3
+    if group and len(s) > g:
+        parts: list = []
+        while s:
+            parts.insert(0, s[-g:])
+            s = s[:-g]
+        s = " ".join(parts)
+    return s
+
+
+def parse_number(text: str):
+    """'$D020', '0xd020', '#FF', 'FFh', '%1010', '0b1010', '1010b', '53280', '-1' -> int, or None."""
+    t = text.strip().replace(" ", "").replace("_", "").replace("'", "")
+    neg = t.startswith("-")
+    if neg:
+        t = t[1:]
+    low = t.lower()
+    base = 10
+    for prefix, b in (("0x", 16), ("&h", 16), ("$", 16), ("#", 16), ("0b", 2), ("%", 2)):
+        if low.startswith(prefix):
+            low, base = low[len(prefix):], b
+            break
+    else:
+        if low.endswith("h") and len(low) > 1:
+            low, base = low[:-1], 16
+        elif low.endswith("b") and len(low) > 1 and set(low[:-1]) <= set("01"):
+            low, base = low[:-1], 2
+    try:
+        value = int(low, base)
+    except ValueError:
+        return None
+    return -value if neg else value
+
+
+def calc_evaluate(tokens, mask: int) -> int:
+    """Evaluate [int | operator | '(' | ')'] with C-like precedence, unsigned modulo mask+1."""
+    out: list = []
+    ops: list = []
+
+    def apply(op):
+        b = out.pop()
+        a = out.pop()
+        if op in ("/", "%") and b == 0:
+            raise ZeroDivisionError
+        r = {"+": lambda: a + b, "-": lambda: a - b, "*": lambda: a * b, "/": lambda: a // b,
+             "%": lambda: a % b, "<<": lambda: a << min(b, 128), ">>": lambda: a >> min(b, 128),
+             "&": lambda: a & b, "|": lambda: a | b, "^": lambda: a ^ b}[op]()
+        out.append(r & mask)
+
+    for t in tokens:
+        if isinstance(t, int):
+            out.append(t & mask)
+        elif t == "(":
+            ops.append(t)
+        elif t == ")":
+            while ops and ops[-1] != "(":
+                apply(ops.pop())
+            if ops:
+                ops.pop()
+        else:
+            while ops and ops[-1] != "(" and CALC_PREC[ops[-1]] >= CALC_PREC[t]:
+                apply(ops.pop())
+            ops.append(t)
+    while ops:
+        op = ops.pop()
+        if op != "(":
+            apply(op)
+    return out[-1] & mask if out else 0
+
+
+class CalcEngine:
+    """State of the programmer's calculator. All values are unsigned, masked to the word size."""
+
+    def __init__(self, base: int = 16, bits: int = 16):
+        self.base = base
+        self.bits = bits
+        self.clear_all()
+
+    @property
+    def mask(self) -> int:
+        return (1 << self.bits) - 1
+
+    def clear_all(self):
+        self.tokens: list = []       # finished part of the expression
+        self.value = 0               # number on display
+        self.ready = False           # value is an operand the next operator will take
+        self.typing = False          # digits append to value
+        self.done = False            # value is the result of '='
+        self.history = ""            # the expression that produced the result
+        self.error = ""
+
+    def clear_entry(self):
+        self.value = 0
+        self.typing = False
+        self.ready = False
+        self.error = ""
+
+    def _fresh(self):
+        if self.error:
+            self.clear_all()
+        if self.done:
+            self.tokens, self.done, self.history = [], False, ""
+
+    def digit(self, d: str) -> bool:
+        d = d.upper()
+        if d not in CALC_DIGITS[self.base]:
+            return False
+        self._fresh()
+        current = self.value if self.typing else 0
+        new = current * self.base + int(d, 16)
+        if new > self.mask:
+            return False
+        self.value, self.typing, self.ready = new, True, True
+        return True
+
+    def backspace(self):
+        if self.typing:
+            self.value //= self.base
+
+    def set_value(self, v: int):
+        """A complete number: paste, Not, negate."""
+        if self.error:
+            self.clear_all()
+        if self.done:
+            self.tokens, self.done = [], False
+        self.value = v & self.mask
+        self.ready, self.typing = True, False
+
+    def unary(self, op: str):
+        if self.error:
+            return
+        if op == "not":
+            self.set_value(~self.value)
+        elif op == "neg":
+            self.set_value(-self.value)
+
+    def operator(self, op: str):
+        if self.error:
+            return
+        if self.done:
+            self.tokens, self.done, self.history = [], False, ""
+        if self.ready:
+            self.tokens.append(self.value)
+        elif self.tokens and self.tokens[-1] in CALC_PREC:
+            self.tokens[-1] = op               # change your mind: replace the operator
+            return
+        elif not self.tokens or self.tokens[-1] == "(":
+            self.tokens.append(self.value)
+        self.tokens.append(op)
+        self.ready = self.typing = False
+        try:                                    # show the running result
+            self.value = calc_evaluate(self._closed(self.tokens[:-1]), self.mask)
+        except (ZeroDivisionError, IndexError):
+            pass
+
+    def open_paren(self):
+        if self.error:
+            return
+        self._fresh()
+        if self.ready and self.typing:
+            return                              # "5(" is not allowed: type an operator first
+        if self.tokens and not (self.tokens[-1] in CALC_PREC or self.tokens[-1] == "("):
+            return
+        self.tokens.append("(")
+        self.ready = self.typing = False
+        self.value = 0
+
+    def close_paren(self):
+        if self.error or self.tokens.count("(") <= self.tokens.count(")"):
+            return
+        if self.ready:
+            self.tokens.append(self.value)
+        elif self.tokens[-1] in CALC_PREC or self.tokens[-1] == "(":
+            return
+        self.tokens.append(")")
+        self.ready = self.typing = False
+        try:
+            self.value = calc_evaluate(self._closed(self.tokens), self.mask)
+        except (ZeroDivisionError, IndexError):
+            pass
+
+    @staticmethod
+    def _closed(tokens):
+        tokens = list(tokens)
+        while tokens and (tokens[-1] in CALC_PREC or tokens[-1] == "("):
+            tokens.pop()
+        return tokens + [")"] * (tokens.count("(") - tokens.count(")"))
+
+    def equals(self):
+        if self.error:
+            self.clear_all()
+            return
+        if self.done or not self.tokens:
+            return
+        toks = list(self.tokens)
+        if self.ready or toks[-1] in CALC_PREC or toks[-1] == "(":
+            toks.append(self.value)
+        toks += [")"] * (toks.count("(") - toks.count(")"))
+        text = self.render(toks) + " ="
+        try:
+            result = calc_evaluate(toks, self.mask)
+        except ZeroDivisionError:
+            self.clear_all()
+            self.history = text
+            self.error = "Cannot divide by zero"
+            return
+        self.tokens, self.value, self.history = [], result, text
+        self.ready, self.typing, self.done = True, False, True
+
+    def set_bits(self, bits: int):
+        self.bits = bits
+        self.value &= self.mask
+        self.tokens = [t & self.mask if isinstance(t, int) else t for t in self.tokens]
+
+    def signed(self) -> int:
+        top = 1 << (self.bits - 1)
+        return self.value - (1 << self.bits) if self.value & top else self.value
+
+    def render(self, tokens=None) -> str:
+        parts = []
+        for t in (self.tokens if tokens is None else tokens):
+            if isinstance(t, int):
+                parts.append(format_number(t, self.base))
+            else:
+                parts.append(CALC_SYMBOLS.get(t, t))
+        return " ".join(parts).replace("( ", "(").replace(" )", ")")
+
+    def expression_text(self) -> str:
+        return self.history if (self.done or self.error) else self.render()
+
+
 # ============================================================================
 #  GUI
 # ============================================================================
@@ -775,7 +1023,7 @@ from PySide6.QtGui import (QAction, QActionGroup, QColor, QFont, QFontDatabase, 
                            QFontMetricsF, QIcon, QKeySequence, QPainter, QPalette, QPixmap,
                            QShortcut, QSyntaxHighlighter, QTextCharFormat, QTextCursor,
                            QTextDocument, QTextFormat)
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,  # noqa: E402
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QSizePolicy,  # noqa: E402
                                QDialogButtonBox, QDockWidget, QFileDialog, QFrame, QGridLayout,
                                QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
                                QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QStyle,
@@ -1724,6 +1972,272 @@ class ScriptsDialog(QDialog):
 
 
 # -- Main window -------------------------------------------------------------
+class BaseRow(QFrame):
+    """One line of the calculator: 'HEX  D020'. Click = use this base, double-click = copy."""
+    clicked = Signal()
+    double_clicked = Signal()
+
+    def __init__(self, name, parent=None):
+        super().__init__(parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(8, 3, 6, 3)
+        self.name = QLabel(name)
+        self.name.setFixedWidth(34)
+        self.value = QLabel("0")
+        self.value.setWordWrap(True)
+        lay.addWidget(self.name, 0, Qt.AlignmentFlag.AlignTop)
+        lay.addWidget(self.value, 1)
+        self.setToolTip("Click: calculate in this base \xb7 double-click: copy")
+        self.set_active(False)
+
+    def set_active(self, on):
+        bar = THEME["accent"] if on else "transparent"
+        bg = "#24272c" if on else "transparent"
+        fg = "#ffffff" if on else THEME["fg"]
+        self.setStyleSheet(f"BaseRow {{ border-left: 3px solid {bar}; background: {bg}; border-radius: 3px; }}"
+                           f"QLabel {{ color: {fg}; background: transparent; }}")
+        f = self.name.font()
+        f.setBold(on)
+        self.name.setFont(f)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+
+    def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self.double_clicked.emit()
+
+
+class CalculatorPanel(QWidget):
+    """Programmer's calculator: HEX / DEC / BIN, word size, + - * / mod, and/or/xor/not, shifts."""
+    insert_requested = Signal(int, int)        # value, base
+    message = Signal(str)
+
+    KEYS = [  # (label, action, row, col, rowspan, colspan, style)
+        ("Lsh", "op:<<", 0, 0, 1, 1, "op"), ("Rsh", "op:>>", 0, 1, 1, 1, "op"),
+        ("And", "op:&", 0, 2, 1, 1, "op"), ("Or", "op:|", 0, 3, 1, 1, "op"),
+        ("Xor", "op:^", 0, 4, 1, 1, "op"), ("Not", "not", 0, 5, 1, 1, "op"),
+        ("A", "d:A", 1, 0, 1, 1, "hex"), ("B", "d:B", 1, 1, 1, 1, "hex"),
+        ("(", "(", 1, 2, 1, 1, "op"), (")", ")", 1, 3, 1, 1, "op"),
+        ("\u232b", "bs", 1, 4, 1, 1, "op"), ("\xf7", "op:/", 1, 5, 1, 1, "op"),
+        ("C", "d:C", 2, 0, 1, 1, "hex"), ("D", "d:D", 2, 1, 1, 1, "hex"),
+        ("7", "d:7", 2, 2, 1, 1, "digit"), ("8", "d:8", 2, 3, 1, 1, "digit"),
+        ("9", "d:9", 2, 4, 1, 1, "digit"), ("\xd7", "op:*", 2, 5, 1, 1, "op"),
+        ("E", "d:E", 3, 0, 1, 1, "hex"), ("F", "d:F", 3, 1, 1, 1, "hex"),
+        ("4", "d:4", 3, 2, 1, 1, "digit"), ("5", "d:5", 3, 3, 1, 1, "digit"),
+        ("6", "d:6", 3, 4, 1, 1, "digit"), ("\u2212", "op:-", 3, 5, 1, 1, "op"),
+        ("CE", "ce", 4, 0, 1, 1, "op"), ("AC", "ac", 4, 1, 1, 1, "op"),
+        ("1", "d:1", 4, 2, 1, 1, "digit"), ("2", "d:2", 4, 3, 1, 1, "digit"),
+        ("3", "d:3", 4, 4, 1, 1, "digit"), ("+", "op:+", 4, 5, 1, 1, "op"),
+        ("Mod", "op:%", 5, 0, 1, 1, "op"), ("\xb1", "neg", 5, 1, 1, 1, "op"),
+        ("0", "d:0", 5, 2, 1, 2, "digit"), ("=", "=", 5, 4, 1, 2, "equals"),
+    ]
+
+    def __init__(self, settings, parent=None):
+        super().__init__(parent)
+        self.settings = settings
+        bits = settings.value("calc/bits", 16, type=int)
+        self.engine = CalcEngine(10,                           # always starts in DEC
+                                 bits if bits in dict((b, n) for n, b in CALC_SIZES) else 16)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        t = THEME
+        self.setStyleSheet(f"""
+            CalculatorPanel QPushButton {{ background: #26282c; color: {t['fg']}; border: none;
+                border-radius: 4px; min-height: 30px; min-width: 30px; padding: 0 2px; }}
+            CalculatorPanel QPushButton:hover {{ background: #30333a; }}
+            CalculatorPanel QPushButton:pressed {{ background: #3a3e46; }}
+            CalculatorPanel QPushButton:disabled {{ background: #1f2023; color: #464a52; }}
+            CalculatorPanel QPushButton[kind="digit"] {{ background: #2f333a; font-weight: bold; }}
+            CalculatorPanel QPushButton[kind="digit"]:hover {{ background: #393e46; }}
+            CalculatorPanel QPushButton[kind="hex"] {{ background: #2b2e34; font-weight: bold; }}
+            CalculatorPanel QPushButton[kind="equals"] {{ background: {t['accent']}; color: #ffffff;
+                font-weight: bold; }}
+            CalculatorPanel QPushButton[kind="equals"]:hover {{ background: #5d9be0; }}
+        """)
+        mono = monospace_font(11)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(6)
+
+        self.expr = QLabel("")
+        self.expr.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.expr.setStyleSheet(f"color: {t['fg_dim']};")
+        self.expr.setFont(mono)
+        self.expr.setMinimumWidth(10)
+        self.big = QLabel("0")
+        self.big.setAlignment(Qt.AlignmentFlag.AlignRight)
+        big_font = monospace_font(20)
+        big_font.setBold(True)
+        self.big.setFont(big_font)
+        self.big.setMinimumWidth(10)
+        for lbl in (self.expr, self.big):      # long numbers must not widen the panel
+            lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lay.addWidget(self.expr)
+        lay.addWidget(self.big)
+
+        self.rows = {}
+        for name, base in (("DEC", 10), ("HEX", 16), ("BIN", 2)):
+            row = BaseRow(name)
+            row.value.setFont(mono)
+            row.name.setFont(mono)
+            row.clicked.connect(lambda b=base: self.set_base(b))
+            row.double_clicked.connect(lambda b=base: self.copy(b))
+            lay.addWidget(row)
+            self.rows[base] = row
+
+        tools = QHBoxLayout()
+        tools.setSpacing(4)
+        self.size_btn = QToolButton()
+        self.size_btn.setToolTip("Word size: click to change")
+        self.size_btn.clicked.connect(lambda _c=False: self.next_size())
+        copy_btn = QToolButton()
+        copy_btn.setText("Copy")
+        copy_btn.setToolTip("Copy the value in the selected base (Ctrl+C)")
+        copy_btn.clicked.connect(lambda _c=False: self.copy(self.engine.base))
+        paste_btn = QToolButton()
+        paste_btn.setText("Paste")
+        paste_btn.setToolTip("Paste a number such as $D020, 0xFF, %1010 or 53280 (Ctrl+V)")
+        paste_btn.clicked.connect(lambda _c=False: self.paste())
+        insert_btn = QToolButton()
+        insert_btn.setText("Insert")
+        insert_btn.setToolTip("Insert the value into the editor, written for its language ($FF, %1010, 0xFF\u2026)")
+        insert_btn.clicked.connect(lambda _c=False: self.insert_requested.emit(self.engine.value, self.engine.base))
+        tools.addWidget(self.size_btn)
+        tools.addStretch(1)
+        for b in (copy_btn, paste_btn, insert_btn):
+            tools.addWidget(b)
+        lay.addLayout(tools)
+
+        grid = QGridLayout()
+        grid.setSpacing(3)
+        self.digit_buttons = {}
+        for label, action, r, c, rs, cs, kind in self.KEYS:
+            btn = QPushButton(label)
+            btn.setProperty("kind", kind)
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            btn.setFixedHeight(30)
+            btn.clicked.connect(lambda _c=False, a=action: self.press(a))
+            grid.addWidget(btn, r, c, rs, cs)
+            if action.startswith("d:"):
+                self.digit_buttons[action[2:]] = btn
+        lay.addLayout(grid)
+        lay.addStretch(1)
+        self.refresh()
+
+    # actions
+    def press(self, action):
+        e = self.engine
+        if action.startswith("d:"):
+            e.digit(action[2:])
+        elif action.startswith("op:"):
+            e.operator(action[3:])
+        elif action == "=":
+            e.equals()
+        elif action == "(":
+            e.open_paren()
+        elif action == ")":
+            e.close_paren()
+        elif action == "bs":
+            e.backspace()
+        elif action == "ce":
+            e.clear_entry()
+        elif action == "ac":
+            e.clear_all()
+        elif action in ("not", "neg"):
+            e.unary(action)
+        self.setFocus()
+        self.refresh()
+
+    def set_base(self, base):
+        self.engine.base = base
+        self.setFocus()
+        self.refresh()
+
+    def next_size(self):
+        bits = [b for _n, b in CALC_SIZES]
+        nxt = bits[(bits.index(self.engine.bits) + 1) % len(bits)] if self.engine.bits in bits else 16
+        self.engine.set_bits(nxt)
+        self.settings.setValue("calc/bits", nxt)
+        self.refresh()
+
+    def copy(self, base):
+        text = format_number(self.engine.value, base, group=False)
+        QApplication.clipboard().setText(text)
+        self.message.emit(f"Copied {text}")
+
+    def paste(self):
+        value = parse_number(QApplication.clipboard().text())
+        if value is None:
+            self.message.emit("Clipboard does not contain a number")
+            return
+        self.engine.set_value(value)
+        self.setFocus()
+        self.refresh()
+
+    def keyPressEvent(self, e):
+        key, text = e.key(), e.text()
+        ctrl = bool(e.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        ops = {"+": "op:+", "-": "op:-", "*": "op:*", "/": "op:/", "%": "op:%", "&": "op:&",
+               "|": "op:|", "^": "op:^", "<": "op:<<", ">": "op:>>", "~": "not", "!": "not",
+               "(": "(", ")": ")", "=": "="}
+        if ctrl and key == Qt.Key.Key_C:
+            self.copy(self.engine.base)
+        elif ctrl and key == Qt.Key.Key_V:
+            self.paste()
+        elif ctrl:
+            super().keyPressEvent(e)
+        elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.press("=")
+        elif key == Qt.Key.Key_Backspace:
+            self.press("bs")
+        elif key == Qt.Key.Key_Escape:
+            self.press("ac")
+        elif key == Qt.Key.Key_Delete:
+            self.press("ce")
+        elif text and text.upper() in CALC_DIGITS[16]:
+            self.press("d:" + text.upper())
+        elif text in ops:
+            self.press(ops[text])
+        else:
+            super().keyPressEvent(e)
+
+    def mousePressEvent(self, e):
+        self.setFocus()
+        super().mousePressEvent(e)
+
+    def refresh(self):
+        e = self.engine
+        self.expr.setText(e.expression_text())
+        self.expr.setToolTip(e.expression_text())
+        if e.error:
+            self.big.setText(e.error)
+        else:
+            self.big.setText(format_number(e.value, e.base))
+        for base, row in self.rows.items():
+            text = format_number(e.value, base)
+            if base == 10 and e.signed() < 0:
+                text += f"  ({e.signed()})"
+            row.value.setText(text)
+            row.set_active(base == e.base)
+        valid = CALC_DIGITS[e.base]
+        for d, btn in self.digit_buttons.items():
+            btn.setEnabled(d in valid)
+        name = next((n for n, b in CALC_SIZES if b == e.bits), "?")
+        self.size_btn.setText(f"{name} \xb7 {e.bits}-bit")
+
+
+def format_for_language(value: int, base: int, syntax: str) -> str:
+    """How a number is written in the editor's language."""
+    if base == 16:
+        return ("0x%X" if syntax == CPP else "$%X") % value
+    if base == 2:
+        return ("0b" if syntax == CPP else "%") + bin(value)[2:]
+    return str(value)
+
+
 class AboutDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1810,7 +2324,17 @@ class MainWindow(QMainWindow):
         self.label_dock = QDockWidget("Labels", self)
         self.label_dock.setObjectName("labels_dock")
         self.label_dock.setWidget(self.label_panel)
+
+        self.calculator = CalculatorPanel(self.settings)
+        self.calculator.insert_requested.connect(self.insert_number)
+        self.calculator.message.connect(lambda text: self.statusBar().showMessage(text, 2500))
+        self.calc_dock = QDockWidget("Calculator", self)
+        self.calc_dock.setObjectName("calc_dock")
+        self.calc_dock.setWidget(self.calculator)
+        # right side: calculator on top, label list below (added in that order)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.calc_dock)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.label_dock)
+        self.calc_dock.hide()                  # optional: View > Calculator (Ctrl+K)
 
         self.output = OutputView()
         self.output.location_clicked.connect(self.open_location)
@@ -1819,6 +2343,8 @@ class MainWindow(QMainWindow):
         self.output_dock.setWidget(self.output)
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.output_dock)
         self.setCorner(Qt.Corner.BottomRightCorner, Qt.DockWidgetArea.RightDockWidgetArea)
+        self.setCorner(Qt.Corner.BottomLeftCorner, Qt.DockWidgetArea.BottomDockWidgetArea)
+
 
         self.label_timer = QTimer(self)
         self.label_timer.setSingleShot(True)
@@ -1835,11 +2361,12 @@ class MainWindow(QMainWindow):
         state = self.settings.value("window_state")
         if geom is not None:
             self.restoreGeometry(geom)
-        if state is not None:
+        if state is not None and self.settings.value("layout/v3", False, type=bool):
             self.restoreState(state)
-        else:
+        else:                                  # first start, or a layout from an older version
             self.resizeDocks([self.label_dock], [270], Qt.Orientation.Horizontal)
             self.resizeDocks([self.output_dock], [210], Qt.Orientation.Vertical)
+        self.settings.setValue("layout/v3", True)
 
         if files:
             self.open_files(files)
@@ -1966,10 +2493,27 @@ class MainWindow(QMainWindow):
         labels_toggle.setShortcut(QKeySequence("Ctrl+L"))
         output_toggle = self.output_dock.toggleViewAction()
         output_toggle.setShortcut(QKeySequence("Ctrl+J"))
-        m.addActions([labels_toggle, output_toggle])
+        calc_toggle = self.calc_dock.toggleViewAction()
+        calc_toggle.setShortcut(QKeySequence("Ctrl+K"))
+        calc_toggle.setText("&Calculator")
+        calc_toggle.setToolTip("Programmer's calculator (Ctrl+K)")
+        calc_toggle.toggled.connect(lambda on: on and QTimer.singleShot(0, self._calculator_opened))
+        self.calc_toggle = calc_toggle
+        m.addActions([labels_toggle, output_toggle, calc_toggle])
 
         m = mb.addMenu("&Help")
         m.addAction(f"&About {APP_NAME}", self.show_about)
+
+    def _calculator_opened(self):
+        self.calculator.set_base(10)           # DEC selected every time it is opened
+        self.calculator.setFocus()
+
+    def insert_number(self, value, base):
+        ed = self.current_editor()
+        if ed is None:
+            return
+        ed.insertPlainText(format_for_language(value, base, ed.syntax))
+        ed.setFocus()
 
     def show_about(self):
         dlg = AboutDialog(self)
@@ -1987,6 +2531,8 @@ class MainWindow(QMainWindow):
         tb.addActions([self.a_build, self.a_program, self.a_stop])
         tb.addSeparator()
         tb.addAction(self.a_scripts)
+        tb.addSeparator()
+        tb.addAction(self.calc_toggle)
 
     def _build_statusbar(self):
         sb = self.statusBar()
@@ -2726,6 +3272,7 @@ def apply_dark_theme(app):
 
 
 def main():
+    faulthandler.enable()                   # on a hard crash, print where in the Python code it happened
     if "--version" in sys.argv:
         print(f"{APP_NAME} {APP_VERSION}")
         return
