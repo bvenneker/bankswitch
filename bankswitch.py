@@ -785,7 +785,22 @@ LINE_ENDINGS = (("No line ending", ""), ("Newline", "\n"), ("Carriage return", "
 ESP32_USB_VIDS = {0x303A: "Espressif", 0x10C4: "CP210x", 0x1A86: "CH340/CH9102", 0x0403: "FTDI"}
 SERIAL_JUNK_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f\ufffd]")     # keeps \t and \n
 THEME_DIM = "#6c7380"                 # same as THEME["fg_dim"]
+SERIAL_TIMESTAMP_COLOR = "#8ec7f5"    # light blue
 SERIAL_PARTIAL_ESC_RE = re.compile(r"\x1b(?:\[[0-9;:?]*)?$")
+
+
+def pyserial_hint() -> str:
+    """How to get pyserial for the Python that is running Bankswitch right now."""
+    exe = sys.executable
+    if getattr(sys, "frozen", False):
+        return ("This packaged Bankswitch was built without pyserial.\n"
+                "Rebuild it with the latest build-appimage.sh (or build-macos.sh).")
+    if sys.prefix != sys.base_prefix:                       # a virtual environment
+        return f"Install it with:\n    {exe} -m pip install pyserial\nand restart Bankswitch."
+    if sys.platform.startswith("linux"):
+        return (f"Bankswitch is running with the system Python ({exe}).\n"
+                "Install it with:\n    sudo apt install python3-serial\nand restart Bankswitch.")
+    return f"Install it with:\n    {exe} -m pip install pyserial\nand restart Bankswitch."
 
 
 def describe_ports(infos):
@@ -830,7 +845,7 @@ class SerialStream:
         text = text.replace("\r\n", "\n").replace("\r", "")
         segments, self.ansi = parse_ansi(text, self.ansi)
         out = []
-        stamp_style = (THEME_DIM, None, False, False, False, False)
+        stamp_style = (SERIAL_TIMESTAMP_COLOR, None, False, False, False, False)
         for seg, style in segments:
             seg = SERIAL_JUNK_RE.sub("", seg)
             if not seg:
@@ -2492,9 +2507,7 @@ class SerialPanel(QWidget):
             for w in (self.port_combo, refresh, self.baud_combo, self.connect_btn, self.send_edit,
                       self.ending, self.send_btn):
                 w.setEnabled(False)
-            self.note("The serial monitor needs pyserial. Install it in the Python that runs Bankswitch, e.g.\n"
-                      "    ~/bankswitch-venv/bin/pip install pyserial\n"
-                      "and restart Bankswitch.")
+            self.note("The serial monitor needs pyserial (the Python serial port library).\n" + pyserial_hint())
         else:
             self.refresh_ports()
         self._update_ui()
