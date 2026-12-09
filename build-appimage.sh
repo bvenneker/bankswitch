@@ -29,7 +29,7 @@ echo "==> Virtual environment with PySide6 + PyInstaller (this takes a minute)"
 python3 -m venv "$BUILD/venv"
 "$BUILD/venv/bin/pip" install --quiet --upgrade pip
 # PySide6-Essentials = QtCore/QtGui/QtWidgets only, keeps the AppImage small
-"$BUILD/venv/bin/pip" install --quiet PySide6-Essentials pyinstaller
+"$BUILD/venv/bin/pip" install --quiet PySide6-Essentials pyserial pyinstaller
 
 echo "==> Bundling Python + Qt with PyInstaller"
 "$BUILD/venv/bin/pyinstaller" --noconfirm --clean --log-level WARN \

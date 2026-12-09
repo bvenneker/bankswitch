@@ -33,7 +33,7 @@ mkdir -p "$BUILD"
 echo "==> Virtual environment with PySide6 + PyInstaller"
 python3 -m venv "$BUILD/venv"
 "$BUILD/venv/bin/pip" install --quiet --upgrade pip
-"$BUILD/venv/bin/pip" install --quiet PySide6-Essentials pyinstaller
+"$BUILD/venv/bin/pip" install --quiet PySide6-Essentials pyserial pyinstaller
 
 echo "==> App icon"
 ICONSET="$BUILD/bankswitch.iconset"

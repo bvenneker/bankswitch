@@ -9,9 +9,7 @@
 </p>
 
 ---
-**But first:** I made this software for me. If anyone else finds it useful, go ahead. No guaranties.
-I use this software to edit and compile Assembly code for 8 bit computers. 
----
+
 Bankswitch is a small, focused editor for retro programming on Linux. It colours
 **KickAssembler** (6502) and **SjASMPlus** (Z80) source, shows every label in a side
 panel, and builds your code by running *your own* Python script, with the output
@@ -24,6 +22,7 @@ so you can work on both sides of the project in one window.
 It is a single Python file. No project files, no plugins, no board manager.
 
 ## Features
+
 **Editing**
 - Syntax colouring for KickAssembler, SjASMPlus and C/C++ (Arduino), detected per file
   and changeable from the *Syntax* menu
@@ -49,6 +48,22 @@ It is a single Python file. No project files, no plugins, no board manager.
 - Click an error such as `main.asm(12)` or `sketch.ino:40:5` to jump to it;
   error lines are marked in the editor
 
+**Programmer's calculator** (View → Calculator, Ctrl+K)
+- HEX, DEC and BIN shown together; click a row to calculate in that base
+- BYTE / WORD / DWORD / QWORD word size, with wrap-around like on the real CPU
+- `+ − × ÷ mod`, `and or xor not`, shifts and parentheses; type on the keyboard or click
+- Paste numbers written as `$D020`, `0xD020`, `%1010` or `53280`; **Insert** puts the
+  result into your code in the right notation for the language
+
+**Serial monitor** (bottom panel, next to Output; Ctrl+Shift+M)
+- Choose the port and baud rate like in the Arduino IDE; ESP32 boards are recognised
+  and listed first
+- Send text with a choice of line ending, optional timestamps, auto-scroll
+- **Program** releases the port during the upload and reconnects afterwards, so you see
+  the board start up
+- Reset button (RTS), filters the garbage some boards send after a reset, shows ESP-IDF
+  log colours
+
 **Arduino sketches**
 - Opening an `.ino` file opens the whole sketch: the main `.ino` first, then the other
   `.ino` files, then the `.h` files
@@ -59,6 +74,7 @@ It is a single Python file. No project files, no plugins, no board manager.
 - Linux (developed on Linux Mint with Cinnamon)
 - Python 3.9 or newer
 - PySide6 (Qt 6)
+- pyserial, for the serial monitor (optional)
 
 ## Installation
 
@@ -67,7 +83,7 @@ desktop uses:
 
 ```sh
 python3 -m venv ~/bankswitch-venv
-~/bankswitch-venv/bin/pip install PySide6
+~/bankswitch-venv/bin/pip install PySide6 pyserial
 ~/bankswitch-venv/bin/python bankswitch.py
 ```
 
@@ -94,6 +110,20 @@ and Qt, so the machine that runs it needs neither. Put `bankswitch.py`,
 
 It uses a private virtual environment and downloads `appimagetool`; it does not
 install anything on your system.
+
+### macOS (Apple Silicon)
+
+Bankswitch also runs on a Mac. Download the `.dmg` from the
+[Releases](https://github.com/bvenneker/bankswitch/releases) page, open it and drag
+Bankswitch to Applications. Because it is a free hobby app that is not registered with
+Apple, macOS blocks it the first time: open **System Settings → Privacy & Security**,
+scroll down to *Security*, click **Open Anyway** and enter your password. After that it
+opens normally. The `.dmg` contains a *READ ME FIRST* with the same steps.
+
+On a Mac all shortcuts use **Cmd** instead of Ctrl.
+
+The `.dmg` is built automatically on GitHub by `.github/workflows/build-macos.yml`
+whenever a release is published. To build it yourself on a Mac, run `./build-macos.sh`.
 
 ## Build and Program scripts
 
@@ -160,6 +190,11 @@ sys.exit(subprocess.call(["arduino-cli", "compile", "--fqbn", "esp32:esp32:esp32
 | Zoom | Ctrl+= / Ctrl+- / Ctrl+0, or Ctrl+mouse wheel |
 | Show/hide label panel | Ctrl+L |
 | Show/hide output panel | Ctrl+J |
+| Show/hide calculator | Ctrl+K |
+| Serial monitor | Ctrl+Shift+M |
+| Show tab in other pane | Shift+click the tab |
+| Focus left / right pane | Ctrl+1 / Ctrl+2 |
+| Close split | Ctrl+Alt+W |
 
 ## Where settings are stored
 
