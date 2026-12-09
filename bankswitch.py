@@ -767,6 +767,91 @@ def decode_bytes(raw: bytes):
 
 
 # ---------------------------------------------------------------------------
+#  Serial monitor (pure logic, no Qt)
+# ---------------------------------------------------------------------------
+try:
+    import serial                       # pyserial
+    import serial.tools.list_ports
+    HAVE_SERIAL = True
+except ImportError:                     # the rest of Bankswitch works without it
+    serial = None
+    HAVE_SERIAL = False
+
+BAUD_RATES = (300, 1200, 2400, 4800, 9600, 19200, 38400, 57600, 74880, 115200,
+              230400, 250000, 460800, 500000, 921600, 1000000, 2000000)
+LINE_ENDINGS = (("No line ending", ""), ("Newline", "\n"), ("Carriage return", "\r"),
+                ("Both NL & CR", "\r\n"))
+# USB vendor IDs of the USB-serial chips found on ESP32 boards
+ESP32_USB_VIDS = {0x303A: "Espressif", 0x10C4: "CP210x", 0x1A86: "CH340/CH9102", 0x0403: "FTDI"}
+SERIAL_JUNK_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f\ufffd]")     # keeps \t and \n
+THEME_DIM = "#6c7380"                 # same as THEME["fg_dim"]
+SERIAL_PARTIAL_ESC_RE = re.compile(r"\x1b(?:\[[0-9;:?]*)?$")
+
+
+def describe_ports(infos):
+    """pyserial port infos -> [(device, label, likely_esp32)], ESP32-like boards first."""
+    out = []
+    for p in infos:
+        dev = p.device
+        vid = getattr(p, "vid", None)
+        if vid is None and (re.match(r"/dev/ttyS\d+$", dev) or "Bluetooth" in dev or "debug-console" in dev):
+            continue                                    # built-in / Bluetooth ports, never a board
+        desc = (getattr(p, "description", "") or "").strip()
+        if desc in ("n/a", dev, os.path.basename(dev)):
+            desc = ""
+        is_esp = vid in ESP32_USB_VIDS
+        label = dev + (f"  \u2013  {desc}" if desc else "")
+        if is_esp:
+            label += "  (likely ESP32)"
+        out.append((dev, label, is_esp))
+    out.sort(key=lambda t: (not t[2], t[0]))
+    return out
+
+
+class SerialStream:
+    """Turns raw bytes from the port into styled text segments for the monitor.
+
+    Handles UTF-8 split over reads, CR/LF, ANSI colours (also when a colour code is
+    split over two reads), garbage bytes after a reset, and optional timestamps."""
+
+    def __init__(self):
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.pending = ""
+        self.ansi = ANSI_RESET
+        self.at_line_start = True
+
+    def feed(self, data: bytes, timestamps: bool = False, now=None):
+        text = self.pending + self.decoder.decode(data)
+        m = SERIAL_PARTIAL_ESC_RE.search(text)
+        if m:                                   # colour code cut in half: wait for the rest
+            self.pending, text = text[m.start():], text[:m.start()]
+        else:
+            self.pending = ""
+        text = text.replace("\r\n", "\n").replace("\r", "")
+        segments, self.ansi = parse_ansi(text, self.ansi)
+        out = []
+        stamp_style = (THEME_DIM, None, False, False, False, False)
+        for seg, style in segments:
+            seg = SERIAL_JUNK_RE.sub("", seg)
+            if not seg:
+                continue
+            if not timestamps:
+                out.append((seg, style))
+                self.at_line_start = seg.endswith("\n")
+                continue
+            for piece in re.split(r"(?<=\n)", seg):
+                if not piece:
+                    continue
+                if self.at_line_start:
+                    t = now if now is not None else time.time()
+                    out.append((time.strftime("%H:%M:%S", time.localtime(t)) + ".%03d  " % int(t % 1 * 1000),
+                                stamp_style))
+                out.append((piece, style))
+                self.at_line_start = piece.endswith("\n")
+        return out
+
+
+# ---------------------------------------------------------------------------
 #  Programmer's calculator (pure logic, no Qt)
 # ---------------------------------------------------------------------------
 CALC_SIZES = (("BYTE", 8), ("WORD", 16), ("DWORD", 32), ("QWORD", 64))
@@ -1019,7 +1104,7 @@ class CalcEngine:
 
 from PySide6.QtCore import (QProcess, QProcessEnvironment, QRect, QSettings, QSize, Qt,  # noqa: E402
                             QTimer, Signal, qVersion)
-from PySide6.QtGui import (QAction, QActionGroup, QColor, QFont, QFontDatabase, QGuiApplication,  # noqa: E402
+from PySide6.QtGui import (QAction, QActionGroup, QColor, QFont, QFontDatabase, QGuiApplication, QIntValidator,  # noqa: E402
                            QFontMetricsF, QIcon, QKeySequence, QPainter, QPalette, QPixmap,
                            QShortcut, QSyntaxHighlighter, QTextCharFormat, QTextCursor,
                            QTextDocument, QTextFormat)
@@ -2302,6 +2387,336 @@ class BaseRow(QFrame):
             self.double_clicked.emit()
 
 
+class PortCombo(QComboBox):
+    """Combo box that refreshes its list of ports just before it opens."""
+    about_to_show = Signal()
+
+    def showPopup(self):
+        self.about_to_show.emit()
+        super().showPopup()
+
+
+class SerialPanel(QWidget):
+    """Serial monitor: like the Arduino IDE's, in the bottom panel."""
+    connected_changed = Signal(bool)
+
+    def __init__(self, settings, parent=None):
+        super().__init__(parent)
+        self.settings = settings
+        self.port = None                        # serial.Serial while connected
+        self.stream = SerialStream()
+        self._resume_dev = None
+        self._resume_tries = 0
+        self.timer = QTimer(self)
+        self.timer.setInterval(20)
+        self.timer.timeout.connect(self._poll)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(6, 4, 6, 6)
+        lay.setSpacing(4)
+
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        self.port_combo = PortCombo()
+        self.port_combo.setMinimumContentsLength(30)
+        self.port_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.port_combo.about_to_show.connect(self.refresh_ports)
+        self.port_combo.activated.connect(lambda _i: self._port_chosen())
+        refresh = QToolButton()
+        refresh.setText("\u27f3")
+        refresh.setToolTip("Look for serial ports again")
+        refresh.clicked.connect(lambda _c=False: self.refresh_ports())
+        self.baud_combo = QComboBox()
+        self.baud_combo.setEditable(True)
+        self.baud_combo.addItems([str(b) for b in BAUD_RATES])
+        self.baud_combo.setValidator(QIntValidator(50, 20000000, self))
+        self.baud_combo.setCurrentText(str(settings.value("serial/baud", 115200, type=int)))
+        self.baud_combo.activated.connect(lambda _i: self._baud_changed())
+        self.baud_combo.lineEdit().editingFinished.connect(self._baud_changed)
+        self.connect_btn = QPushButton("Connect")
+        self.connect_btn.setMinimumWidth(96)
+        self.connect_btn.clicked.connect(lambda _c=False: self.toggle_connection())
+        self.reset_btn = QToolButton()
+        self.reset_btn.setText("Reset board")
+        self.reset_btn.setToolTip("Restart the board through the RTS line, like the EN/reset button")
+        self.reset_btn.clicked.connect(lambda _c=False: self.reset_board())
+        self.autoscroll = QCheckBox("Auto-scroll")
+        self.autoscroll.setChecked(settings.value("serial/autoscroll", True, type=bool))
+        self.autoscroll.toggled.connect(lambda on: self.settings.setValue("serial/autoscroll", on))
+        self.timestamps = QCheckBox("Timestamps")
+        self.timestamps.setChecked(settings.value("serial/timestamps", False, type=bool))
+        self.timestamps.toggled.connect(lambda on: self.settings.setValue("serial/timestamps", on))
+        clear = QToolButton()
+        clear.setText("Clear")
+        clear.clicked.connect(lambda _c=False: self.view.clear())
+        top.addWidget(QLabel("Port"))
+        top.addWidget(self.port_combo, 1)
+        top.addWidget(refresh)
+        top.addSpacing(6)
+        top.addWidget(QLabel("Baud"))
+        top.addWidget(self.baud_combo)
+        top.addWidget(self.connect_btn)
+        top.addWidget(self.reset_btn)
+        top.addStretch(1)
+        top.addWidget(self.autoscroll)
+        top.addWidget(self.timestamps)
+        top.addWidget(clear)
+        lay.addLayout(top)
+
+        self.view = QPlainTextEdit()
+        self.view.setObjectName("serialview")
+        self.view.setReadOnly(True)
+        self.view.setUndoRedoEnabled(False)
+        self.view.setFrameShape(QFrame.Shape.NoFrame)
+        self.view.setMaximumBlockCount(20000)
+        lay.addWidget(self.view, 1)
+
+        bottom = QHBoxLayout()
+        bottom.setSpacing(6)
+        self.send_edit = QLineEdit()
+        self.send_edit.setPlaceholderText("Message to send (Enter)")
+        self.send_edit.returnPressed.connect(self.send)
+        self.ending = QComboBox()
+        for name, _e in LINE_ENDINGS:
+            self.ending.addItem(name)
+        self.ending.setCurrentText(settings.value("serial/ending", "Newline"))
+        self.ending.activated.connect(lambda _i: self.settings.setValue("serial/ending", self.ending.currentText()))
+        self.send_btn = QPushButton("Send")
+        self.send_btn.clicked.connect(lambda _c=False: self.send())
+        bottom.addWidget(self.send_edit, 1)
+        bottom.addWidget(self.ending)
+        bottom.addWidget(self.send_btn)
+        lay.addLayout(bottom)
+
+        if not HAVE_SERIAL:
+            for w in (self.port_combo, refresh, self.baud_combo, self.connect_btn, self.send_edit,
+                      self.ending, self.send_btn):
+                w.setEnabled(False)
+            self.note("The serial monitor needs pyserial. Install it in the Python that runs Bankswitch, e.g.\n"
+                      "    ~/bankswitch-venv/bin/pip install pyserial\n"
+                      "and restart Bankswitch.")
+        else:
+            self.refresh_ports()
+        self._update_ui()
+
+    # ---- state
+    def is_connected(self):
+        return self.port is not None
+
+    def current_device(self):
+        return self.port_combo.currentData() or ""
+
+    def set_font(self, font):
+        self.view.setFont(font)
+
+    def _update_ui(self):
+        on = self.is_connected()
+        self.connect_btn.setText("Disconnect" if on else "Connect")
+        self.reset_btn.setEnabled(on)
+        self.send_btn.setEnabled(on)
+        self.send_edit.setEnabled(HAVE_SERIAL)
+
+    # ---- ports
+    def refresh_ports(self, prefer=None):
+        if not HAVE_SERIAL:
+            return
+        current = prefer or (self.port.port if self.port is not None else None) \
+            or self.current_device() or self.settings.value("serial/port", "")
+        try:
+            ports = describe_ports(serial.tools.list_ports.comports())
+        except Exception:                       # listing ports must never take the IDE down
+            ports = []
+        self.port_combo.blockSignals(True)
+        self.port_combo.clear()
+        for dev, label, _esp in ports:
+            self.port_combo.addItem(label, dev)
+        if not ports:
+            self.port_combo.addItem("(no serial ports found - plug in the board and press \u27f3)", "")
+        idx = self.port_combo.findData(current) if current else -1
+        if idx < 0:
+            idx = 0                             # ESP32-like boards are sorted to the top
+        self.port_combo.setCurrentIndex(idx)
+        self.port_combo.blockSignals(False)
+
+    def _port_chosen(self):
+        dev = self.current_device()
+        if dev:
+            self.settings.setValue("serial/port", dev)
+        if self.is_connected() and dev and dev != self.port.port:
+            self.disconnect_port(quiet=True)
+            self.connect_port()
+
+    def _baud(self):
+        try:
+            return max(50, int(self.baud_combo.currentText()))
+        except ValueError:
+            return 115200
+
+    def _baud_changed(self):
+        baud = self._baud()
+        self.settings.setValue("serial/baud", baud)
+        if self.is_connected() and self.port.baudrate != baud:
+            try:
+                self.port.baudrate = baud
+                self.note(f"Baud rate changed to {baud}")
+            except (serial.SerialException, OSError, ValueError) as exc:
+                self.note(f"Could not change the baud rate: {exc}")
+
+    # ---- connect / disconnect
+    def toggle_connection(self):
+        if self.is_connected():
+            self.disconnect_port()
+        else:
+            self.connect_port()
+
+    def connect_port(self, quiet=False):
+        if not HAVE_SERIAL or self.is_connected():
+            return self.is_connected()
+        dev = self.current_device()
+        if not dev:
+            if not quiet:
+                self.note("No serial port selected")
+            return False
+        baud = self._baud()
+        try:
+            s = serial.Serial()
+            s.port = dev
+            s.baudrate = baud
+            s.timeout = 0
+            s.dtr = False                       # don't reset the board or hold it in download mode
+            s.rts = False
+            s.open()
+        except (serial.SerialException, OSError, ValueError) as exc:
+            if not quiet:
+                hint = ""
+                if "ermission" in str(exc) and sys.platform.startswith("linux"):
+                    hint = "\n    Fix: sudo usermod -aG dialout $USER   (then log out and back in)"
+                elif "busy" in str(exc).lower():
+                    hint = "\n    Another program is using this port (Arduino IDE, a monitor, an upload?)"
+                self.note(f"Could not open {dev}: {exc}{hint}")
+            return False
+        self.port = s
+        self.stream = SerialStream()
+        self.settings.setValue("serial/port", dev)
+        self.settings.setValue("serial/baud", baud)
+        self.note(f"Connected to {dev} at {baud} baud")
+        self.timer.start()
+        self._update_ui()
+        self.connected_changed.emit(True)
+        return True
+
+    def disconnect_port(self, reason="Disconnected", quiet=False):
+        self.timer.stop()
+        if self.port is not None:
+            try:
+                self.port.close()
+            except Exception:
+                pass
+            self.port = None
+            if not quiet:
+                self.note(reason)
+            self.connected_changed.emit(False)
+        self._update_ui()
+
+    def _poll(self):
+        if self.port is None:
+            return
+        try:
+            n = self.port.in_waiting
+            data = self.port.read(min(n, 65536)) if n else b""
+        except (serial.SerialException, OSError, TypeError) as exc:
+            self.disconnect_port(f"Connection lost ({exc}). Board unplugged?")
+            return
+        if data:
+            self._append(self.stream.feed(data, self.timestamps.isChecked()))
+
+    # ---- uploads need the port: release it, and come back afterwards
+    def release_for_upload(self):
+        if not self.is_connected():
+            return False
+        self._resume_dev = self.port.port
+        self.disconnect_port("Port released for the upload")
+        return True
+
+    def resume_after_upload(self):
+        if self._resume_dev:
+            self._resume_tries = 12             # up to ~6 s: the board may need a moment to reappear
+            self._try_resume()
+
+    def _try_resume(self):
+        if self.is_connected() or not self._resume_dev:
+            return
+        self.refresh_ports(prefer=self._resume_dev)
+        if self.current_device() == self._resume_dev and self.connect_port(quiet=True):
+            self._resume_dev = None
+            return
+        self._resume_tries -= 1
+        if self._resume_tries > 0:
+            QTimer.singleShot(500, self._try_resume)
+        else:
+            self.note(f"Could not reconnect to {self._resume_dev}")
+            self._resume_dev = None
+
+    # ---- actions
+    def reset_board(self):
+        if self.port is None:
+            return
+        try:
+            self.port.rts = True                # EN low: board held in reset
+        except (serial.SerialException, OSError) as exc:
+            self.note(f"Reset failed: {exc}")
+            return
+        self.note("Reset")
+
+        def release():
+            if self.port is not None:
+                try:
+                    self.port.reset_input_buffer()
+                    self.port.rts = False       # EN high: board starts
+                except (serial.SerialException, OSError):
+                    pass
+        QTimer.singleShot(100, release)
+
+    def send(self):
+        if self.port is None:
+            return
+        ending = dict(LINE_ENDINGS).get(self.ending.currentText(), "\n")
+        try:
+            self.port.write((self.send_edit.text() + ending).encode("utf-8"))
+        except (serial.SerialException, OSError) as exc:
+            self.disconnect_port(f"Could not send ({exc})")
+            return
+        self.send_edit.clear()
+
+    # ---- output
+    def note(self, text):
+        """A dim status line between the data, like '-- Connected --'."""
+        if not self.stream.at_line_start:
+            self._append([("\n", ANSI_RESET)])
+        self._append([(f"\u2014 {text} \u2014\n", (THEME["fg_dim"], None, False, False, True, False))])
+        self.stream.at_line_start = True
+
+    def _append(self, segments):
+        sb = self.view.verticalScrollBar()
+        cur = QTextCursor(self.view.document())
+        cur.movePosition(QTextCursor.MoveOperation.End)
+        for seg, (fg, bg, bold, dim, italic, under) in segments:
+            fmt = QTextCharFormat()
+            color = QColor(fg or THEME["fg"])
+            fmt.setForeground(color.darker(150) if dim else color)
+            if bg:
+                fmt.setBackground(QColor(bg))
+            if bold:
+                fmt.setFontWeight(QFont.Weight.Bold)
+            if italic:
+                fmt.setFontItalic(True)
+            if under:
+                fmt.setFontUnderline(True)
+            cur.insertText(seg, fmt)
+        if self.autoscroll.isChecked():
+            sb.setValue(sb.maximum())
+
+
 class CalculatorPanel(QWidget):
     """Programmer's calculator: HEX / DEC / BIN, word size, + - * / mod, and/or/xor/not, shifts."""
     insert_requested = Signal(int, int)        # value, base
@@ -2582,6 +2997,7 @@ class MainWindow(QMainWindow):
         self.current_action = "build"
         self.recent = self._json_setting("recent_files", [])
         self.proc: Optional[QProcess] = None
+        self._serial_resume = False
         self._stopped = False
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.build_start = 0.0
@@ -2627,9 +3043,17 @@ class MainWindow(QMainWindow):
 
         self.output = OutputView()
         self.output.location_clicked.connect(self.open_location)
-        self.output_dock = QDockWidget("Output", self)
+        self.serial = SerialPanel(self.settings)
+        self.bottom_tabs = QTabWidget()
+        self.bottom_tabs.setDocumentMode(True)
+        self.bottom_tabs.addTab(self.output, "Output")
+        self.bottom_tabs.addTab(self.serial, "Serial Monitor")
+        self.serial.connected_changed.connect(lambda on: self.bottom_tabs.setTabText(
+            1, "Serial Monitor \u25cf" if on else "Serial Monitor"))
+        self.output_dock = QDockWidget("Output / Serial Monitor", self)
         self.output_dock.setObjectName("output_dock")
-        self.output_dock.setWidget(self.output)
+        self.output_dock.setWidget(self.bottom_tabs)
+        self.output_dock.setTitleBarWidget(QWidget())      # the tabs are the title
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.output_dock)
         self.setCorner(Qt.Corner.BottomRightCorner, Qt.DockWidgetArea.RightDockWidgetArea)
         self.setCorner(Qt.Corner.BottomLeftCorner, Qt.DockWidgetArea.BottomDockWidgetArea)
@@ -2783,6 +3207,8 @@ class MainWindow(QMainWindow):
         labels_toggle.setShortcut(QKeySequence("Ctrl+L"))
         output_toggle = self.output_dock.toggleViewAction()
         output_toggle.setShortcut(QKeySequence("Ctrl+J"))
+        serial_act = m.addAction("Serial &Monitor", lambda: self.show_bottom(1, focus=True))
+        serial_act.setShortcut(QKeySequence("Ctrl+Shift+M"))
         m.addSeparator()
         unsplit = m.addAction("Close &Split", lambda: self.tabs.close_split())
         unsplit.setShortcut(QKeySequence("Ctrl+Alt+W"))
@@ -2814,6 +3240,14 @@ class MainWindow(QMainWindow):
                 self.tabs.show_in_other_pane(self.tabs.indexOf(ed))
                 self.tabs.focus_pane(1 if split.get("active") == 1 else 0)
                 break
+
+    def show_bottom(self, tab, focus=False):
+        """Show the bottom panel with the Output (0) or Serial Monitor (1) tab."""
+        self.output_dock.show()
+        self.output_dock.raise_()
+        self.bottom_tabs.setCurrentIndex(tab)
+        if focus and tab == 1:
+            self.serial.send_edit.setFocus()
 
     def insert_number(self, value, base):
         ed = self.current_editor()
@@ -3104,6 +3538,7 @@ class MainWindow(QMainWindow):
         out = QFont(font)
         out.setPointSize(max(6, self.font_size - 1))
         self.output.setFont(out)
+        self.serial.set_font(out)
 
     # -- saving / closing --
     def _save_current(self, save_as=False):
@@ -3188,6 +3623,7 @@ class MainWindow(QMainWindow):
             if not self.maybe_save(ed):
                 event.ignore()
                 return
+        self.serial.disconnect_port(quiet=True)
         if self.proc is not None:
             self.proc.kill()
             self.proc.waitForFinished(1000)
@@ -3378,9 +3814,10 @@ class MainWindow(QMainWindow):
         for e in self.editors():
             e.set_error_lines({})
         self.output.begin([cwd, src_dir, script_dir])
-        self.output_dock.setWindowTitle(f"Output \u2013 {action.title()}")
-        self.output_dock.show()
-        self.output_dock.raise_()
+        self.bottom_tabs.setTabText(0, f"Output \u2013 {action.title()}")
+        self.show_bottom(0)
+        if action == "program" and self.serial.release_for_upload():
+            self._serial_resume = True          # reconnect the monitor when the upload is done
         self.output.write_line(f"$ cd {shlex.quote(cwd)}", "info")
         self.output.write_line("$ " + " ".join(shlex.quote(a) for a in shown), "cmd")
 
@@ -3453,6 +3890,11 @@ class MainWindow(QMainWindow):
         self.proc = None
         p.deleteLater()
         self.update_actions()
+        if self._serial_resume:                 # Program is done: give the port back to the monitor
+            self._serial_resume = False
+            if code == 0 and not self._stopped:
+                self.show_bottom(1)
+            QTimer.singleShot(800, self.serial.resume_after_upload)
         n_err = sum(1 for loc in self.output.locations if loc[3] == "error")
         self.statusBar().showMessage(
             f"{what} OK" if code == 0 and not n_err else f"{what} finished: {n_err} error location(s)", 4000)
@@ -3462,6 +3904,9 @@ class MainWindow(QMainWindow):
         if p is not self.proc or err != QProcess.ProcessError.FailedToStart:
             return
         self.output.write_line(f"Could not start the {self.current_action} script: {p.errorString()}", "error")
+        if self._serial_resume:
+            self._serial_resume = False
+            QTimer.singleShot(300, self.serial.resume_after_upload)
         self.proc = None
         p.deleteLater()
         self.update_actions()
@@ -3555,7 +4000,7 @@ def apply_dark_theme(app):
                         border: none; border-right: 1px solid {t['border']}; border-top: 2px solid transparent; }}
         QTabBar::tab:selected {{ background: {t['bg']}; color: #e8e8e8; border-top: 2px solid {t['accent']}; }}
         QTabBar::tab:hover:!selected {{ background: #24262a; }}
-        QPlainTextEdit#output {{ background: {t['output_bg']}; }}
+        QPlainTextEdit#output, QPlainTextEdit#serialview {{ background: {t['output_bg']}; }}
         QTreeWidget {{ background: {t['window']}; border: none; }}
         QTreeWidget::item {{ padding: 2px 0; }}
         QTreeWidget::item:selected {{ background: #2c3a52; color: #ffffff; }}
