@@ -1,0 +1,41 @@
+# Builds Bankswitch.app for Apple Silicon Macs on GitHub's own Mac and makes a .dmg.
+#
+#  - Actions tab > "macOS app" > "Run workflow": builds a .dmg you can download
+#    from that run (under "Artifacts"; you need to be logged in to GitHub).
+#  - Publishing a release with a tag like v1.0.0: the .dmg is attached to the
+#    release, so anyone can download it from the Releases page.
+name: macOS app
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: write          # needed to attach the .dmg to a release
+
+jobs:
+  build:
+    runs-on: macos-26      # Apple Silicon (arm64)
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build Bankswitch.app and .dmg
+        run: |
+          chmod +x build-macos.sh
+          ./build-macos.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Bankswitch-macos
+          path: Bankswitch-*.dmg
+
+      - name: Attach the .dmg to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" Bankswitch-*.dmg --clobber
