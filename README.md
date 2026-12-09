@@ -60,7 +60,7 @@ It is a single Python file. No project files, no plugins, no board manager.
 - Paste numbers written as `$D020`, `0xD020`, `%1010` or `53280`; **Insert** puts the
   result into your code in the right notation for the language
 
-**Serial monitor** (bottom panel, next to Output; Ctrl+Shift+M)
+**Serial monitor** (Ctrl+Shift+M; a tab next to Output)
 - Choose the port and baud rate like in the Arduino IDE; ESP32 boards are recognised
   and listed first
 - Send text with a choice of line ending, optional timestamps, auto-scroll

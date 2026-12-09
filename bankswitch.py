@@ -2958,6 +2958,35 @@ def format_for_language(value: int, base: int, syntax: str) -> str:
     return str(value)
 
 
+class SidePanel(QWidget):
+    """Right-hand panel: the calculator on top at a fixed height, the label list
+    taking all the room below it. One panel, so the two always stay together."""
+
+    def __init__(self, calculator, labels, parent=None):
+        super().__init__(parent)
+        self.calculator = calculator
+        self.labels = labels
+        calculator.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.labels_header = QLabel("Labels")
+        self.labels_header.setContentsMargins(8, 6, 8, 0)
+        self.labels_header.setStyleSheet(f"color: #9aa0aa; border-top: 1px solid {THEME['border']};"
+                                         f" padding-top: 5px;")
+        self.filler = QWidget()                 # takes the room when the label list is hidden
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        lay.addWidget(calculator)
+        lay.addWidget(self.labels_header)
+        lay.addWidget(labels, 1)
+        lay.addWidget(self.filler, 1)
+
+    def set_parts(self, calc_on, labels_on):
+        self.calculator.setVisible(calc_on)
+        self.labels.setVisible(labels_on)
+        self.labels_header.setVisible(calc_on and labels_on)
+        self.filler.setVisible(calc_on and not labels_on)
+
+
 class AboutDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -3039,35 +3068,37 @@ class MainWindow(QMainWindow):
         # docks
         self.label_panel = LabelPanel()
         self.label_panel.label_activated.connect(self.jump_to_line)
-        self.label_dock = QDockWidget("Labels", self)
-        self.label_dock.setObjectName("labels_dock")
-        self.label_dock.setWidget(self.label_panel)
-
         self.calculator = CalculatorPanel(self.settings)
         self.calculator.insert_requested.connect(self.insert_number)
         self.calculator.message.connect(lambda text: self.statusBar().showMessage(text, 2500))
-        self.calc_dock = QDockWidget("Calculator", self)
-        self.calc_dock.setObjectName("calc_dock")
-        self.calc_dock.setWidget(self.calculator)
-        # right side: calculator on top, label list below (added in that order)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.calc_dock)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.label_dock)
-        self.calc_dock.hide()                  # optional: View > Calculator (Ctrl+K)
+        self.side = SidePanel(self.calculator, self.label_panel)
+        self.side_dock = QDockWidget("Labels", self)
+        self.side_dock.setObjectName("side_dock")
+        self.side_dock.setWidget(self.side)
+        # fixed in place: no moving, floating or closing (Ctrl+K / Ctrl+L switch the parts)
+        self.side_dock.setFeatures(QDockWidget.DockWidgetFeature.NoDockWidgetFeatures)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.side_dock)
+        self._labels_title = "Labels"
 
+        # bottom: Output and Serial Monitor, each its own panel (tabs, detachable)
         self.output = OutputView()
         self.output.location_clicked.connect(self.open_location)
-        self.serial = SerialPanel(self.settings)
-        self.bottom_tabs = QTabWidget()
-        self.bottom_tabs.setDocumentMode(True)
-        self.bottom_tabs.addTab(self.output, "Output")
-        self.bottom_tabs.addTab(self.serial, "Serial Monitor")
-        self.serial.connected_changed.connect(lambda on: self.bottom_tabs.setTabText(
-            1, "Serial Monitor \u25cf" if on else "Serial Monitor"))
-        self.output_dock = QDockWidget("Output / Serial Monitor", self)
+        self.output_dock = QDockWidget("Output", self)
         self.output_dock.setObjectName("output_dock")
-        self.output_dock.setWidget(self.bottom_tabs)
-        self.output_dock.setTitleBarWidget(QWidget())      # the tabs are the title
+        self.output_dock.setWidget(self.output)
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.output_dock)
+        self.serial = SerialPanel(self.settings)
+        self.serial_dock = QDockWidget("Serial Monitor", self)
+        self.serial_dock.setObjectName("serial_dock")
+        self.serial_dock.setWidget(self.serial)
+        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.serial_dock)
+        self.tabifyDockWidget(self.output_dock, self.serial_dock)
+        for dock in (self.output_dock, self.serial_dock):     # fixed in place, can only be closed
+            dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
+        self.setTabPosition(Qt.DockWidgetArea.BottomDockWidgetArea, QTabWidget.TabPosition.North)
+        self.output_dock.raise_()
+        self.serial.connected_changed.connect(lambda on: self.serial_dock.setWindowTitle(
+            "Serial Monitor \u25cf" if on else "Serial Monitor"))
         self.setCorner(Qt.Corner.BottomRightCorner, Qt.DockWidgetArea.RightDockWidgetArea)
         self.setCorner(Qt.Corner.BottomLeftCorner, Qt.DockWidgetArea.BottomDockWidgetArea)
 
@@ -3087,12 +3118,16 @@ class MainWindow(QMainWindow):
         state = self.settings.value("window_state")
         if geom is not None:
             self.restoreGeometry(geom)
-        if state is not None and self.settings.value("layout/v3", False, type=bool):
+        if state is not None and self.settings.value("layout/v4", False, type=bool):
             self.restoreState(state)
         else:                                  # first start, or a layout from an older version
-            self.resizeDocks([self.label_dock], [270], Qt.Orientation.Horizontal)
+            self.resizeDocks([self.side_dock], [270], Qt.Orientation.Horizontal)
             self.resizeDocks([self.output_dock], [210], Qt.Orientation.Vertical)
-        self.settings.setValue("layout/v3", True)
+        self.settings.setValue("layout/v4", True)
+        for dock in (self.side_dock, self.output_dock, self.serial_dock):
+            if dock.isFloating():              # a layout saved while panels could still float
+                dock.setFloating(False)
+        self._apply_side()                     # which parts of the right-hand panel are shown
 
         if files:
             self.open_files(files)
@@ -3216,12 +3251,17 @@ class MainWindow(QMainWindow):
         m = mb.addMenu("&View")
         m.addActions([self.a_zoom_in, self.a_zoom_out, self.a_zoom_reset])
         m.addSeparator()
-        labels_toggle = self.label_dock.toggleViewAction()
+        labels_toggle = QAction("&Labels / Symbols", self)
+        labels_toggle.setCheckable(True)
+        labels_toggle.setChecked(self.settings.value("panel/labels", True, type=bool))
         labels_toggle.setShortcut(QKeySequence("Ctrl+L"))
+        labels_toggle.toggled.connect(lambda _on: self._apply_side())
+        self.labels_toggle = labels_toggle
         output_toggle = self.output_dock.toggleViewAction()
         output_toggle.setShortcut(QKeySequence("Ctrl+J"))
         serial_act = m.addAction("Serial &Monitor", lambda: self.show_bottom(1, focus=True))
         serial_act.setShortcut(QKeySequence("Ctrl+Shift+M"))
+        output_toggle.setText("&Output")
         m.addSeparator()
         unsplit = m.addAction("Close &Split", lambda: self.tabs.close_split())
         unsplit.setShortcut(QKeySequence("Ctrl+Alt+W"))
@@ -3230,16 +3270,35 @@ class MainWindow(QMainWindow):
         right = m.addAction("Focus &Right Pane", lambda: self.tabs.focus_pane(1))
         right.setShortcut(QKeySequence("Ctrl+2"))
         m.addSeparator()
-        calc_toggle = self.calc_dock.toggleViewAction()
+        calc_toggle = QAction("&Calculator", self)
+        calc_toggle.setCheckable(True)
+        calc_toggle.setChecked(self.settings.value("panel/calc", False, type=bool))
         calc_toggle.setShortcut(QKeySequence("Ctrl+K"))
-        calc_toggle.setText("&Calculator")
         calc_toggle.setToolTip("Programmer's calculator (Ctrl+K)")
+        calc_toggle.toggled.connect(lambda _on: self._apply_side())
         calc_toggle.toggled.connect(lambda on: on and QTimer.singleShot(0, self._calculator_opened))
         self.calc_toggle = calc_toggle
         m.addActions([labels_toggle, output_toggle, calc_toggle])
 
         m = mb.addMenu("&Help")
         m.addAction(f"&About {APP_NAME}", self.show_about)
+
+    def _apply_side(self):
+        """Show the calculator and/or label list in the right-hand panel."""
+        calc_on = self.calc_toggle.isChecked()
+        labels_on = self.labels_toggle.isChecked()
+        self.side.set_parts(calc_on, labels_on)
+        self.side_dock.setVisible(calc_on or labels_on)
+        self.settings.setValue("panel/calc", calc_on)
+        self.settings.setValue("panel/labels", labels_on)
+        self._update_side_title()
+
+    def _update_side_title(self):
+        self.side.labels_header.setText(self._labels_title)
+        if self.calc_toggle.isChecked():
+            self.side_dock.setWindowTitle("Calculator")
+        else:
+            self.side_dock.setWindowTitle(self._labels_title)
 
     def _calculator_opened(self):
         self.calculator.set_base(10)           # DEC selected every time it is opened
@@ -3255,10 +3314,10 @@ class MainWindow(QMainWindow):
                 break
 
     def show_bottom(self, tab, focus=False):
-        """Show the bottom panel with the Output (0) or Serial Monitor (1) tab."""
-        self.output_dock.show()
-        self.output_dock.raise_()
-        self.bottom_tabs.setCurrentIndex(tab)
+        """Bring the Output (0) or Serial Monitor (1) panel to the front."""
+        dock = self.serial_dock if tab == 1 else self.output_dock
+        dock.show()
+        dock.raise_()
         if focus and tab == 1:
             self.serial.send_edit.setFocus()
 
@@ -3464,7 +3523,8 @@ class MainWindow(QMainWindow):
         self._update_window_title()
         if ed is None:
             self.label_panel.set_labels([])
-            self.label_dock.setWindowTitle("Labels")
+            self._labels_title = "Labels"
+            self._update_side_title()
             self.pos_label.setText("")
             self.syntax_label.setText("")
             self.script_label.setText("")
@@ -3506,7 +3566,8 @@ class MainWindow(QMainWindow):
     def _show_labels(self, ed):
         self.label_panel.set_labels(ed.labels)
         title = "Symbols" if ed.syntax == CPP else "Labels"
-        self.label_dock.setWindowTitle(f"{title} ({len(ed.labels)})")
+        self._labels_title = f"{title} ({len(ed.labels)})"
+        self._update_side_title()
         self.label_panel.sync_to_line(ed.textCursor().blockNumber())
 
     def refresh_labels(self):
@@ -3827,7 +3888,7 @@ class MainWindow(QMainWindow):
         for e in self.editors():
             e.set_error_lines({})
         self.output.begin([cwd, src_dir, script_dir])
-        self.bottom_tabs.setTabText(0, f"Output \u2013 {action.title()}")
+        self.output_dock.setWindowTitle(f"Output \u2013 {action.title()}")
         self.show_bottom(0)
         if action == "program" and self.serial.release_for_upload():
             self._serial_resume = True          # reconnect the monitor when the upload is done
