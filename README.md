@@ -10,10 +10,15 @@
 
 ---
 
+> **A personal tool, shared as-is.**
+> I made Bankswitch for myself, and it is built around the way I work: my projects,
+> my assemblers, my hardware. You are welcome to use it, change it or borrow from it
+> if it suits you. It comes **without any guarantee and without support**: I may not
+> answer issues, fix bugs you run into, or add features you ask for.
+
 Bankswitch is a small, focused editor for retro programming on Linux. It colours
-**KickAssembler** (6502) and **SjASMPlus** (Z80) source, shows every label in a side
-panel, and builds your code by running *your own* Python script, with the output
-right below the editor.
+**6502** and **Z80** assembly source, shows every label in a side panel, and builds
+your code by running *your own* Python script, with the output right below the editor.
 
 Many retro projects today talk to modern hardware such as an ESP32 on a cartridge or
 expansion port. That's why Bankswitch also edits **Arduino sketches** (`.ino`, C/C++),
@@ -24,7 +29,7 @@ It is a single Python file. No project files, no plugins, no board manager.
 ## Features
 
 **Editing**
-- Syntax colouring for KickAssembler, SjASMPlus and C/C++ (Arduino), detected per file
+- Syntax colouring for 6502 assembly, Z80 assembly and C/C++ (Arduino), detected per file
   and changeable from the *Syntax* menu
 - Dark theme throughout; asks the window manager for a dark title bar (X11)
 - Line numbers, current-line highlight, highlighting of the word under the cursor
@@ -36,7 +41,7 @@ It is a single Python file. No project files, no plugins, no board manager.
 - Tabs are always converted to 4 spaces
 
 **Navigation**
-- Label panel: every label, constant, macro and function, with SjASMPlus local labels
+- Label panel: every label, constant, macro and function, with local labels
   and C++ methods nested under their parent. Click to jump, type to filter, sort A–Z.
 - Ctrl+click or F12 on a name jumps to its definition, also in other open files and
   other source files in the same folder. Alt+Left jumps back.
@@ -153,13 +158,13 @@ is set, so tools that support it keep their colours.
 For a new file in a folder that already has settings, the dialog is pre-filled with the
 same scripts, so included files and multi-file sketches only need a click on OK.
 
-### Example: KickAssembler build script
+### Example: assembler build script
 
 ```python
 #!/usr/bin/env python3
 import subprocess, sys
 src = sys.argv[1]                       # Arguments: {file}
-sys.exit(subprocess.call(["java", "-jar", "/opt/kickass/KickAss.jar", src]))
+sys.exit(subprocess.call(["your-assembler", src]))   # the 6502 or Z80 assembler you use
 ```
 
 ### Example: compile and upload an ESP32 sketch

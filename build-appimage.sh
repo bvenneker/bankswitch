@@ -79,7 +79,11 @@ rm -f "$OUT"
 # extract-and-run: works even when FUSE is not installed
 APPIMAGE_EXTRACT_AND_RUN=1 ARCH="$ARCH" "$TOOL" "$APPDIR" "$OUT"
 
+[[ -f "$OUT" ]] || { echo "error: $OUT was not created; build folder kept for inspection"; exit 1; }
+
+echo "==> Cleaning up"
+rm -rf "$BUILD"                # only reached when everything above succeeded (set -e)
+
 echo
 echo "Done: $OUT ($(du -h "$OUT" | cut -f1))"
 echo "Run it with:  $OUT [file.asm]"
-echo "The build folder can be removed with:  rm -rf '$BUILD'"

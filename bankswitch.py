@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Bankswitch - a small dark-themed IDE for KickAssembler (6502) and SjASMPlus (Z80),
+Bankswitch - a small dark-themed IDE for 6502 and Z80 assembly,
 that also edits Arduino sketches (.ino, C/C++). Opening an .ino file opens all
 .ino and .h files of its sketch, the main sketch first.
 
-  * Syntax colouring for KickAssembler and SjASMPlus, auto-detected per file
+  * Syntax colouring for 6502 and Z80 assembly, auto-detected per file
     (override via the Syntax menu; the choice is remembered per file)
   * Label panel on the right: click to jump, filter, A-Z sort, follows the cursor
   * Build (F5 / Ctrl+B) and Program (F6 / Ctrl+U): each runs a script chosen per
@@ -20,7 +20,7 @@ that also edits Arduino sketches (.ino, C/C++). Opening an .ino file opens all
 
 Requirements:  Python 3.9+ and PySide6       pip install PySide6
 
-Version 1.0.0 - https://github.com/bvenneker/bankswitch
+Version 1.1.0 - https://github.com/bvenneker/bankswitch
 This is free and unencumbered software released into the public domain
 (The Unlicense, see https://unlicense.org).
 Usage:         python3 bankswitch.py [file.asm | sketch.ino ...]
@@ -441,7 +441,7 @@ def find_definition(labels, word: str, line: Optional[int] = None) -> Optional[L
     word = word.strip().rstrip(":")
     if not word:
         return None
-    if word.startswith("."):                       # SjASMPlus local label
+    if word.startswith("."):                       # Z80 local label
         parent = enclosing_parent(labels, line) if line is not None else None
         for lab in labels:
             if lab.name == word and lab.parent == parent:
@@ -520,9 +520,9 @@ INDENT = " " * TAB_WIDTH
 # Locations in build output -------------------------------------------------
 LOC_PATTERNS = [
     re.compile(r'File "(?P<file>[^"]+)", line (?P<line>\d+)'),                           # Python traceback
-    re.compile(r"(?P<file>[^\s:()\"'<>]+)\((?P<line>\d+)(?:,(?P<col>\d+))?\)"),          # sjasmplus: f.asm(12):
-    re.compile(r"\((?P<file>[^()]+?)\s+(?P<line>\d+):(?P<col>\d+)\)"),                  # kickass: (f.asm 12:5)
-    re.compile(r"at line (?P<line>\d+), column (?P<col>\d+) in (?P<file>.+?)\s*$"),      # kickass (classic)
+    re.compile(r"(?P<file>[^\s:()\"'<>]+)\((?P<line>\d+)(?:,(?P<col>\d+))?\)"),          # Z80 assembler: f.asm(12):
+    re.compile(r"\((?P<file>[^()]+?)\s+(?P<line>\d+):(?P<col>\d+)\)"),                  # 6502 assembler: (f.asm 12:5)
+    re.compile(r"at line (?P<line>\d+), column (?P<col>\d+) in (?P<file>.+?)\s*$"),      # 6502 assembler (older format)
     re.compile(r"(?P<file>[^\s:()\"'<>]+):(?P<line>\d+)(?::(?P<col>\d+))?"),             # generic f.asm:12:5
 ]
 # CSI sequences (colours, cursor moves), OSC sequences (titles, hyperlinks), other short escapes
@@ -687,7 +687,7 @@ def expand_args(template: str, src: str):
 
 
 APP_NAME = "Bankswitch"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 APP_URL = "https://github.com/bvenneker/bankswitch"
 APP_ID = "bankswitch"
 OLD_APP_ID = "asmide"          # earlier name: its settings are taken over once
@@ -2977,7 +2977,7 @@ class AboutDialog(QDialog):
             f"<h2 style='margin:0'>{APP_NAME} <span style='color:{t['fg_dim']}; font-weight:normal'>"
             f"{APP_VERSION}</span></h2>"
             f"<p>A dark-themed Linux IDE for 6502 and Z80 assembly<br>"
-            f"(KickAssembler, SjASMPlus) and ESP32 / Arduino sketches.</p>"
+            f"and ESP32 / Arduino sketches.</p>"
             f"<p><a style='color:{t['accent']}' href='{APP_URL}'>{APP_URL}</a></p>"
             f"<p style='color:{t['fg_dim']}'>Free and unencumbered software, released into the<br>"
             f"public domain (<a style='color:{t['accent']}' href='https://unlicense.org'>The Unlicense</a>)."
