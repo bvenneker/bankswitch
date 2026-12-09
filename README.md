@@ -24,13 +24,14 @@ so you can work on both sides of the project in one window.
 It is a single Python file. No project files, no plugins, no board manager.
 
 ## Features
-
 **Editing**
 - Syntax colouring for KickAssembler, SjASMPlus and C/C++ (Arduino), detected per file
   and changeable from the *Syntax* menu
 - Dark theme throughout; asks the window manager for a dark title bar (X11)
 - Line numbers, current-line highlight, highlighting of the word under the cursor
 - Tabs; files you had open are restored on the next start
+- Split view for wide screens: **Shift+click** a tab to show it next to the current one.
+  The label panel, Find, Build and the other commands follow the pane you work in
 - Find and replace; the match is clearly highlighted and centred when the view has to scroll
 - Toggle comment, go to line, smart Home, auto-indent
 - Tabs are always converted to 4 spaces

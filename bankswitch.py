@@ -1024,6 +1024,7 @@ from PySide6.QtGui import (QAction, QActionGroup, QColor, QFont, QFontDatabase, 
                            QShortcut, QSyntaxHighlighter, QTextCharFormat, QTextCursor,
                            QTextDocument, QTextFormat)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QSizePolicy,  # noqa: E402
+                               QMenu, QSplitter, QStackedWidget, QTabBar,
                                QDialogButtonBox, QDockWidget, QFileDialog, QFrame, QGridLayout,
                                QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
                                QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QStyle,
@@ -1518,6 +1519,297 @@ class CodeEditor(QPlainTextEdit):
 
 
 # -- Output panel ------------------------------------------------------------
+class EditorTabs(QWidget):
+    """One tab bar over one or two editor panes side by side.
+
+    Click a tab: show it in the active pane.  Shift+click: show it in the other pane
+    (opening the split if needed).  The active pane is the one last clicked or typed in;
+    currentWidget() is its editor, so all commands work on the active pane."""
+    currentChanged = Signal(int)
+    tabCloseRequested = Signal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.bar = QTabBar()
+        self.bar.setDocumentMode(True)
+        self.bar.setTabsClosable(True)
+        self.bar.setMovable(True)
+        self.bar.setExpanding(False)
+        self.bar.setUsesScrollButtons(True)
+        self.bar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.bar.setDrawBase(False)            # Qt's base line under the tabs shows up light
+        self._fix_bar_height()
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setHandleWidth(3)
+        self.frames = []
+        self.stacks = []
+        for _ in range(2):
+            frame = QFrame()
+            frame.setObjectName("pane")
+            fl = QVBoxLayout(frame)
+            fl.setContentsMargins(0, 0, 0, 0)
+            stack = QStackedWidget()
+            fl.addWidget(stack)
+            self.splitter.addWidget(frame)
+            self.frames.append(frame)
+            self.stacks.append(stack)
+        self.frames[1].hide()
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        lay.addWidget(self.bar)
+        lay.addWidget(self.splitter, 1)
+        # solid dark background everywhere, so no gap between widgets can show a light colour
+        for w in [self, self.splitter] + self.frames + self.stacks:
+            w.setAutoFillBackground(True)
+            pal = w.palette()
+            pal.setColor(QPalette.ColorRole.Window, QColor(THEME["bg"]))
+            w.setPalette(pal)
+
+        self.editors: list = []            # in tab order
+        self.shown: list = [None, None]    # editor visible in the left / right pane
+        self.active = 0
+        self._busy = False                 # ignore tab bar signals while we change things
+        self.bar.tabBarClicked.connect(self._on_clicked)
+        self.bar.currentChanged.connect(self._on_bar_current)
+        self.bar.tabCloseRequested.connect(lambda i: self.tabCloseRequested.emit(i))
+        self.bar.tabMoved.connect(self._on_moved)
+        self.bar.customContextMenuRequested.connect(self._context_menu)
+        QApplication.instance().focusChanged.connect(self._on_focus)
+        self._update_look()
+
+    def _fix_bar_height(self):
+        """A stand-alone QTabBar that gets its tabs before the window is shown can keep
+        the zero height it had while empty. A fixed minimum height prevents that."""
+        self.bar.setMinimumHeight(self.bar.fontMetrics().height() + 18)
+        self.bar.updateGeometry()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._fix_bar_height()
+
+    # --- QTabWidget-like API used by the main window
+    @property
+    def split(self):
+        return self.shown[1] is not None
+
+    def count(self):
+        return len(self.editors)
+
+    def widget(self, i):
+        return self.editors[i] if 0 <= i < len(self.editors) else None
+
+    def indexOf(self, ed):
+        for i, e in enumerate(self.editors):
+            if e is ed:
+                return i
+        return -1
+
+    def currentWidget(self):
+        return self.shown[self.active]
+
+    def currentIndex(self):
+        return self.indexOf(self.currentWidget())
+
+    def setTabText(self, i, text):
+        self.bar.setTabText(i, text)
+
+    def setTabToolTip(self, i, text):
+        self.bar.setTabToolTip(i, text)
+
+    def addTab(self, ed, title):
+        self._busy = True
+        try:
+            self.editors.append(ed)
+            self.stacks[0].addWidget(ed)
+            idx = self.bar.addTab(title)
+        finally:
+            self._busy = False
+        self.bar.updateGeometry()
+        self._update_marks()
+        return idx
+
+    def setCurrentIndex(self, i):
+        if not 0 <= i < len(self.editors):
+            return
+        ed = self.editors[i]
+        pane = self._pane_of(ed)
+        if pane is None:
+            pane = self.active
+            self._place(ed, pane)
+        self._activate(pane)
+
+    def setCurrentWidget(self, ed):
+        self.setCurrentIndex(self.indexOf(ed))
+
+    def removeTab(self, i):
+        if not 0 <= i < len(self.editors):
+            return
+        ed = self.editors[i]
+        pane = self._pane_of(ed)
+        was_split = self.split
+        self._busy = True
+        try:
+            self.editors.pop(i)
+            self.bar.removeTab(i)
+            for st in self.stacks:
+                if st.indexOf(ed) >= 0:
+                    st.removeWidget(ed)
+        finally:
+            self._busy = False
+        if pane is None:                       # a tab that was not on screen
+            self._sync_bar()
+            return
+        self.shown[pane] = None
+        other = 1 - pane
+        # fill the pane with a neighbouring tab that is not already in the other pane
+        for cand in self.editors[i:] + self.editors[:i][::-1]:
+            if cand is not self.shown[other]:
+                self._place(cand, pane)
+                self._activate(self.active)
+                return
+        if was_split:                          # nothing left for this pane: close the split
+            survivor = self.shown[other]
+            self.shown = [None, None]
+            self._unsplit_widgets()
+            if survivor is not None:
+                self._place(survivor, 0)
+            self._activate(0)
+            return
+        self.active = 0
+        self._sync_bar()
+        self.currentChanged.emit(-1)
+
+    # --- split handling
+    def show_in_other_pane(self, i):
+        if not 0 <= i < len(self.editors):
+            return
+        ed = self.editors[i]
+        pane = self._pane_of(ed)
+        if not self.split:
+            if pane == 0 or len(self.editors) < 2:
+                return                         # it is already the one on screen
+            self.frames[1].show()
+            self._place(ed, 1)
+            w = max(self.splitter.width(), 2)
+            self.splitter.setSizes([w // 2, w - w // 2])
+            self._activate(1)
+        elif pane is not None:
+            self._activate(pane)
+        else:
+            target = 1 - self.active
+            self._place(ed, target)
+            self._activate(target)
+
+    def close_split(self):
+        if not self.split:
+            return
+        keep = self.shown[self.active]
+        self.shown = [None, None]
+        self._unsplit_widgets()
+        self._place(keep, 0)
+        self._activate(0)
+
+    def focus_pane(self, pane):
+        if pane == 1 and not self.split:
+            return
+        if self.shown[pane] is not None:
+            self._activate(pane)
+
+    # --- internals
+    def _pane_of(self, ed):
+        for p in (0, 1):
+            if ed is not None and self.shown[p] is ed:
+                return p
+        return None
+
+    def _unsplit_widgets(self):
+        st0, st1 = self.stacks
+        for w in [st1.widget(k) for k in range(st1.count())]:
+            st1.removeWidget(w)
+            st0.addWidget(w)
+        self.frames[1].hide()
+
+    def _place(self, ed, pane):
+        other = self.stacks[1 - pane]
+        if other.indexOf(ed) >= 0:
+            other.removeWidget(ed)
+        stack = self.stacks[pane]
+        if stack.indexOf(ed) < 0:
+            stack.addWidget(ed)
+        stack.setCurrentWidget(ed)
+        self.shown[pane] = ed
+
+    def _activate(self, pane, focus=True):
+        self.active = pane
+        ed = self.shown[pane]
+        self._sync_bar()
+        self._update_look()
+        if focus and ed is not None:
+            ed.setFocus()
+        self.currentChanged.emit(self.indexOf(ed))
+
+    def _sync_bar(self):
+        i = self.indexOf(self.shown[self.active])
+        if i >= 0 and self.bar.currentIndex() != i:
+            self._busy = True
+            try:
+                self.bar.setCurrentIndex(i)
+            finally:
+                self._busy = False
+        self._update_marks()
+
+    def _update_marks(self):
+        other = self.shown[1 - self.active] if self.split else None
+        for k, e in enumerate(self.editors):
+            self.bar.setTabTextColor(k, QColor(THEME["accent"]) if e is other else QColor(THEME["fg"]))
+
+    def _update_look(self):
+        for p, frame in enumerate(self.frames):
+            on = self.split and p == self.active
+            color = THEME["accent"] if on else THEME["bg"]
+            frame.setStyleSheet(f"QFrame#pane {{ border: none; border-top: 2px solid {color}; "
+                                f"background: {THEME['bg']}; }}")
+
+    def _on_clicked(self, i):
+        if i >= 0 and QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier:
+            self.show_in_other_pane(i)
+
+    def _on_bar_current(self, i):
+        if not self._busy and i >= 0:
+            self.setCurrentIndex(i)
+
+    def _on_moved(self, a, b):
+        self.editors.insert(b, self.editors.pop(a))
+        self._update_marks()
+
+    def _on_focus(self, _old, new):
+        w = new
+        while w is not None and not isinstance(w, CodeEditor):
+            w = w.parentWidget()
+        if w is None:
+            return
+        pane = self._pane_of(w)
+        if pane is not None and pane != self.active:
+            self._activate(pane, focus=False)
+
+    def _context_menu(self, pos):
+        i = self.bar.tabAt(pos)
+        menu = QMenu(self)
+        other = menu.addAction("Show in Other Pane  (Shift+click)")
+        other.setEnabled(i >= 0 and len(self.editors) > 1)
+        other.triggered.connect(lambda _c=False: self.show_in_other_pane(i))
+        unsplit = menu.addAction("Close Split")
+        unsplit.setEnabled(self.split)
+        unsplit.triggered.connect(lambda _c=False: self.close_split())
+        menu.addSeparator()
+        close = menu.addAction("Close Tab")
+        close.setEnabled(i >= 0)
+        close.triggered.connect(lambda _c=False: self.tabCloseRequested.emit(i))
+        menu.exec(self.bar.mapToGlobal(pos))
+
+
 class OutputView(QPlainTextEdit):
     location_clicked = Signal(str, int, int)
 
@@ -2302,10 +2594,7 @@ class MainWindow(QMainWindow):
         self.resize(1320, 860)
 
         # central: tabs + find bar
-        self.tabs = QTabWidget()
-        self.tabs.setDocumentMode(True)
-        self.tabs.setTabsClosable(True)
-        self.tabs.setMovable(True)
+        self.tabs = EditorTabs()
         self.tabs.tabCloseRequested.connect(self.close_tab)
         self.tabs.currentChanged.connect(lambda _i: self.on_tab_changed())
         self.find_bar = FindBar(self)
@@ -2378,6 +2667,7 @@ class MainWindow(QMainWindow):
             idx = self.settings.value("session_index", 0, type=int)
             if 0 <= idx < self.tabs.count():
                 self.tabs.setCurrentIndex(idx)
+            self._restore_split()
         if self.tabs.count() == 0:
             self.new_file()
         self.update_actions()
@@ -2493,6 +2783,14 @@ class MainWindow(QMainWindow):
         labels_toggle.setShortcut(QKeySequence("Ctrl+L"))
         output_toggle = self.output_dock.toggleViewAction()
         output_toggle.setShortcut(QKeySequence("Ctrl+J"))
+        m.addSeparator()
+        unsplit = m.addAction("Close &Split", lambda: self.tabs.close_split())
+        unsplit.setShortcut(QKeySequence("Ctrl+Alt+W"))
+        left = m.addAction("Focus &Left Pane", lambda: self.tabs.focus_pane(0))
+        left.setShortcut(QKeySequence("Ctrl+1"))
+        right = m.addAction("Focus &Right Pane", lambda: self.tabs.focus_pane(1))
+        right.setShortcut(QKeySequence("Ctrl+2"))
+        m.addSeparator()
         calc_toggle = self.calc_dock.toggleViewAction()
         calc_toggle.setShortcut(QKeySequence("Ctrl+K"))
         calc_toggle.setText("&Calculator")
@@ -2507,6 +2805,15 @@ class MainWindow(QMainWindow):
     def _calculator_opened(self):
         self.calculator.set_base(10)           # DEC selected every time it is opened
         self.calculator.setFocus()
+
+    def _restore_split(self):
+        split = self._json_setting("session_split", {})
+        right = split.get("right") or ""
+        for ed in self.editors():
+            if right and ed.path == right:
+                self.tabs.show_in_other_pane(self.tabs.indexOf(ed))
+                self.tabs.focus_pane(1 if split.get("active") == 1 else 0)
+                break
 
     def insert_number(self, value, base):
         ed = self.current_editor()
@@ -2885,7 +3192,11 @@ class MainWindow(QMainWindow):
             self.proc.kill()
             self.proc.waitForFinished(1000)
         self._save_json("session_files", [ed.path for ed in self.editors() if ed.path])
-        self.settings.setValue("session_index", self.tabs.currentIndex())
+        left, right = self.tabs.shown
+        self.settings.setValue("session_index", self.tabs.indexOf(left))
+        self._save_json("session_split", {
+            "right": right.path if right is not None and right.path else "",
+            "active": self.tabs.active})
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("window_state", self.saveState())
         event.accept()
@@ -3239,6 +3550,7 @@ def apply_dark_theme(app):
         QMainWindow::separator {{ background: {t['border']}; width: 3px; height: 3px; }}
         QDockWidget::title {{ background: #202226; padding: 5px 8px; color: #9aa0aa; }}
         QTabWidget::pane {{ border: none; }}
+        QSplitter::handle {{ background: {t['border']}; }}
         QTabBar::tab {{ background: {t['window']}; color: #8b919c; padding: 6px 14px;
                         border: none; border-right: 1px solid {t['border']}; border-top: 2px solid transparent; }}
         QTabBar::tab:selected {{ background: {t['bg']}; color: #e8e8e8; border-top: 2px solid {t['accent']}; }}
