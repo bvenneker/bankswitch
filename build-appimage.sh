@@ -36,6 +36,8 @@ echo "==> Bundling Python + Qt with PyInstaller"
     --name bankswitch --windowed \
     --add-data "$PWD/bankswitch.png:." \
     --exclude-module tkinter \
+    --exclude-module serial.tools.list_ports_windows --exclude-module serial.tools.list_ports_osx \
+    --exclude-module serial.serialwin32 --exclude-module serial.win32 \
     --distpath "$BUILD/dist" --workpath "$BUILD/work" --specpath "$BUILD" \
     "$PWD/bankswitch.py"
 
