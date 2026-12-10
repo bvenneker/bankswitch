@@ -20,7 +20,7 @@ that also edits Arduino sketches (.ino, C/C++). Opening an .ino file opens all
 
 Requirements:  Python 3.9+ and PySide6       pip install PySide6
 
-Version 1.1.0 - https://github.com/bvenneker/bankswitch
+Version 1.1.3 - https://github.com/bvenneker/bankswitch
 This is free and unencumbered software released into the public domain
 (The Unlicense, see https://unlicense.org).
 Usage:         python3 bankswitch.py [file.asm | sketch.ino ...]
@@ -724,7 +724,7 @@ def expand_args(template: str, src: str):
 
 
 APP_NAME = "Bankswitch"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.3"
 APP_URL = "https://github.com/bvenneker/bankswitch"
 APP_ID = "bankswitch"
 OLD_APP_ID = "asmide"          # earlier name: its settings are taken over once
